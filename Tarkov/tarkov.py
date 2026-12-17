@@ -2,11 +2,13 @@
 
 """监听 Tarkov 战局，局内按快捷键切换放行，结算时结束未标记的游戏。"""
 
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 from ctypes import wintypes
 from datetime import date
 import importlib.util
 import logging
+import msvcrt
 import os
 from pathlib import Path
 import re
@@ -20,7 +22,8 @@ import winreg
 log = logging.getLogger("tarkov")
 GAME_EXE = "EscapeFromTarkov.exe"
 STEAM_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 3932890"
-POLL_SECONDS = 0.010
+LOBBY_SECONDS = 1.0
+RAID_SECONDS = 0.001
 SESSION = re.compile(r"log_(\d{4})\.(\d\d)\.(\d\d)_(\d{1,2})-(\d\d)-(\d\d)_[\d.]+")
 
 # 只在启动绑定时检查键盘状态。绑定成功后只处理该组合键的 Windows 消息。
@@ -181,51 +184,124 @@ class ProcessEntry(ctypes.Structure):
     )
 
 
-def process_exists(exe: str) -> bool:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    for name in ("Process32FirstW", "Process32NextW"):
-        function = getattr(kernel32, name)
-        function.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
-        function.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-    if snapshot == ctypes.c_void_p(-1).value:
-        raise RuntimeError(f"Process check failed (Windows error {ctypes.get_last_error()})")
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x100000
+INVALID_HANDLE = ctypes.c_void_p(-1).value
+WAIT_TIMEOUT = 258
+
+
+def load_kernel32():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, dword, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    kernel.CreateToolhelp32Snapshot.argtypes = (dword, dword)
+    kernel.CreateToolhelp32Snapshot.restype = handle
+    for func in (kernel.Process32FirstW, kernel.Process32NextW):
+        func.argtypes = (handle, ctypes.POINTER(ProcessEntry))
+        func.restype = boolean
+    kernel.OpenProcess.argtypes = (dword, boolean, dword)
+    kernel.OpenProcess.restype = handle
+    kernel.QueryFullProcessImageNameW.argtypes = (
+        handle, dword, wintypes.LPWSTR, ctypes.POINTER(dword))
+    kernel.QueryFullProcessImageNameW.restype = boolean
+    kernel.GetProcessTimes.argtypes = [handle] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = boolean
+    kernel.TerminateProcess.argtypes = (handle, wintypes.UINT)
+    kernel.TerminateProcess.restype = boolean
+    kernel.WaitForSingleObject.argtypes = (handle, dword)
+    kernel.WaitForSingleObject.restype = dword
+    kernel.CloseHandle.argtypes = (handle,)
+    kernel.CloseHandle.restype = boolean
+    kernel.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, dword, dword, ctypes.c_void_p, dword, dword, handle)
+    kernel.CreateFileW.restype = handle
+    kernel.FindFirstChangeNotificationW.argtypes = (wintypes.LPCWSTR, boolean, dword)
+    kernel.FindFirstChangeNotificationW.restype = handle
+    for func in (kernel.FindNextChangeNotification, kernel.FindCloseChangeNotification):
+        func.argtypes = (handle,)
+        func.restype = boolean
+    return kernel
+
+
+kernel = load_kernel32()
+
+
+def signaled(handle: int) -> bool:
+    result = kernel.WaitForSingleObject(handle, 0)
+    if result == WAIT_TIMEOUT:
+        return False
+    if result != 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return True
+
+
+def process_ids(name: str) -> list[int]:
+    snapshot = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snapshot == INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
+        ids = []
         entry = ProcessEntry()
         entry.dwSize = ctypes.sizeof(entry)
-        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        found = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         while found:
-            if entry.szExeFile.casefold() == exe.casefold():
-                return True
-            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+            if entry.szExeFile.casefold() == name.casefold():
+                ids.append(entry.th32ProcessID)
+            found = kernel.Process32NextW(snapshot, ctypes.byref(entry))
         error = ctypes.get_last_error()
-        if error != 18:  # ERROR_NO_MORE_FILES is the normal end of enumeration.
-            raise RuntimeError(f"Process check failed (Windows error {error})")
-        return False
+        if error != 18:  # ERROR_NO_MORE_FILES 表示正常枚举完成。
+            raise ctypes.WinError(error)
+        return ids
     finally:
-        if not kernel32.CloseHandle(snapshot):
-            raise RuntimeError(f"Snapshot close failed (Windows error {ctypes.get_last_error()})")
+        kernel.CloseHandle(snapshot)
 
 
-def stop_tarkov() -> None:
-    if not process_exists(GAME_EXE):
-        return
-    taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
-    result = subprocess.run(
-        [str(taskkill), "/F", "/IM", GAME_EXE],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        check=False,
-    )
-    # 检查与执行之间游戏可能已自行退出。
-    if result.returncode and process_exists(GAME_EXE):
-        raise RuntimeError(f"taskkill failed for {GAME_EXE} (exit code {result.returncode})")
+def matches_session(handle: int, executable: Path, session_ns: int) -> bool:
+    image = ctypes.create_unicode_buffer(32768)
+    length = wintypes.DWORD(len(image))
+    if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if Path(image.value).resolve() != executable:
+        return False
+    # 旧日志不能用于结束之后才启动的游戏。FILETIME 的单位为自 1601 年起的 100ns。
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    return (created - 116444736000000000) * 100 <= session_ns and not signaled(handle)
+
+
+@contextmanager
+def game_process(executable: Path, session: Path):
+    executable = executable.resolve(strict=True)
+    info = session.stat()
+    session_ns = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    access = PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    with ExitStack() as handles:
+        matches = []
+        failure = None
+        for pid in process_ids(executable.name):
+            handle = kernel.OpenProcess(access, False, pid)
+            if not handle:
+                failure = ctypes.WinError(ctypes.get_last_error())
+                continue
+            handles.callback(kernel.CloseHandle, handle)
+            try:
+                if matches_session(handle, executable, session_ns):
+                    matches.append(handle)
+            except OSError as error:
+                failure = error
+        if not matches and failure is not None:
+            raise failure
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one live game process for this session, found {len(matches)}")
+        yield matches[0]
+
+
+def stop_tarkov(handle: int) -> None:
+    # 句柄指向开局时核验的实例。成功仅表示系统已受理异步终止请求。
+    if not kernel.TerminateProcess(handle, 1):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 def load_display_api(user32):
@@ -363,54 +439,6 @@ def is_raid_end(line: bytes) -> bool:
     )
 
 
-class Raid:
-    def __init__(self, user32, status: StatusWindow):
-        self.user32 = user32
-        self.status = status
-        self.message = wintypes.MSG()
-        self.reset()
-
-    def reset(self) -> None:
-        self.active = False
-        self.marked = False
-        self.status.hide()
-
-    def read_hotkeys(self) -> None:
-        while self.user32.PeekMessageW(ctypes.byref(self.message), None,
-                                      WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
-            if self.message.message != WM_HOTKEY:
-                raise KeyboardInterrupt
-            if self.active and self.message.wParam == HOTKEY_ID:
-                self.marked = not self.marked
-                self.status.show(self.marked)
-                log.info("Raid marked: KEEP Tarkov." if self.marked
-                         else "Mark cancelled: FORCE CLOSE at raid end.")
-
-    def start(self) -> None:
-        self.reset()
-        self.read_hotkeys()
-        self.active = True
-        self.status.show(False)
-        log.info("Raid started.")
-
-    def handle_line(self, line: bytes) -> None:
-        if is_raid_start(line):
-            self.start()
-        elif self.active and is_raid_end(line):
-            # 先处理同一轮询周期内已排队的按键，在执行外部命令前消费本局。
-            self.read_hotkeys()
-            keep = self.marked
-            self.reset()
-            if keep:
-                log.info("Raid ended: keeping Tarkov open.")
-                return
-            try:
-                stop_tarkov()
-                log.info("Unmarked raid ended: stop request handled.")
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-                log.error("Could not stop Tarkov: %s", error)
-
-
 def latest_session(logs: Path):
     # 小时可能为一位数，按日期时间分量比较，避免把早晨排在晚上之后。
     latest = None
@@ -424,26 +452,75 @@ def latest_session(logs: Path):
     return latest, stamp
 
 
+def open_log(path: Path):
+    # 允许游戏在读取期间继续追加、重命名或删除日志。
+    read, share_all, open_existing = 0x80000000, 0x7, 3
+    handle = kernel.CreateFileW(str(path), read, share_all, None, open_existing, 0, None)
+    if handle == INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb", buffering=65536)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class LogTail:
-    def __init__(self, logs: Path, raid: Raid):
-        self.raid = raid
+    """两套监听器共享同一个读取位置。切换时只消费到事件行的换行符。"""
+
+    def __init__(self, logs: Path):
         self.logs = logs
-        self.root_stamp = None
         self.session = None
         self.latest_time = ()
-        self.session_stamp = None
         self.path = None
+        self.stream = None
         self.offset = 0
         self.partial = b""
-        self.refresh()
-        if self.path:
-            self.resume()
 
-    def resume(self) -> None:
-        # 从末尾向前找最近的开局或结算。历史记录只用于恢复状态，不执行动作。
-        with self.path.open("rb") as stream:
-            self.offset = position = stream.seek(0, os.SEEK_END)
-            suffix = b""
+    def close(self) -> None:
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+    def select(self, path) -> None:
+        self.close()
+        self.path = path
+        self.offset = 0
+        self.partial = b""
+
+    def refresh(self) -> None:
+        # 多次新建目录可能得到相同的修改时间。仅在局外或收到名称变更时枚举。
+        folder, timestamp = latest_session(self.logs)
+        if timestamp < self.latest_time:
+            # 最新会话被删除时不能倒退重放旧日志。
+            folder = None
+        else:
+            self.latest_time = timestamp
+        self.session = folder
+        current = max(folder.glob("* output_*.log"), default=None) if folder else None
+        if current != self.path:
+            self.select(current)
+        elif current and self.stream:
+            if not os.path.samestat(current.stat(), os.fstat(self.stream.fileno())):
+                self.select(current)
+
+    def open(self) -> None:
+        if self.stream is None:
+            self.stream = open_log(self.path)
+            self.stream.seek(self.offset)
+
+    def resume(self) -> bool:
+        # 启动时倒查最近一次状态。只恢复局内状态，不触发历史结算。
+        self.open()
+        stream = self.stream
+        self.offset = position = stream.seek(0, os.SEEK_END)
+        suffix = b""
+        try:
             while position:
                 size = min(position, 65536)
                 position -= size
@@ -454,85 +531,189 @@ class LogTail:
                 suffix = lines.pop(0) if position and lines else b""
                 for line in reversed(lines):
                     if is_raid_end(line):
-                        return
+                        return False
                     if is_raid_start(line):
-                        self.raid.start()
-                        return
+                        return True
+            return False
+        finally:
+            stream.seek(self.offset)
 
-    def refresh(self) -> None:
-        root_stamp = self.logs.stat().st_mtime_ns
-        if root_stamp != self.root_stamp:
-            folder, timestamp = latest_session(self.logs)
-            if timestamp > self.latest_time:
-                self.raid.reset()
-                self.latest_time = timestamp
-                self.session = folder
-                self.session_stamp = None
-            self.root_stamp = root_stamp
-        if not self.session:
+    def next_event(self):
+        # BufferedReader 保留预读的后续行。短读时留下半行供下一次拼接。
+        self.open()
+        while line := self.stream.readline():
+            self.offset += len(line)
+            if self.partial:
+                line = self.partial + line
+                self.partial = b""
+            if not line.endswith(b"\n"):
+                self.partial = line
+                return None
+            if is_raid_end(line):
+                return "end"
+            if is_raid_start(line):
+                return "start"
+        return None
+
+
+class Hotkey:
+    def __init__(self, user32):
+        self.user32 = user32
+        self.message = wintypes.MSG()
+
+    def toggled(self) -> bool:
+        # 同一批消息按奇偶次数切换，先取最终标记，不在终止请求前绘制或输出。
+        changed = False
+        while self.user32.PeekMessageW(ctypes.byref(self.message), None,
+                                      WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+            if self.message.message != WM_HOTKEY:
+                raise KeyboardInterrupt
+            if self.message.wParam == HOTKEY_ID:
+                changed = not changed
+        return changed
+
+
+class LobbyMonitor:
+    def __init__(self, tail: LogTail, hotkey: Hotkey, status: StatusWindow):
+        self.tail = tail
+        self.hotkey = hotkey
+        self.status = status
+        self.startup = True
+
+    def wait_for_raid(self) -> None:
+        last_error = None
+        while True:
+            self.hotkey.toggled()  # 丢弃局外按键。
+            self.status.pump()
+            try:
+                self.tail.refresh()
+                if self.startup:
+                    if self.tail.path and self.tail.resume():
+                        self.startup = False
+                        return
+                    self.startup = False
+                if self.tail.path:
+                    size = self.tail.path.stat().st_size
+                    if size < self.tail.offset:
+                        self.tail.select(self.tail.path)
+                    if size > self.tail.offset:
+                        while event := self.tail.next_event():
+                            if event == "start":
+                                return
+                last_error = None
+            except OSError as error:
+                if str(error) != last_error:
+                    last_error = str(error)
+                    log.error("Lobby log read failed, retrying: %s", error)
+            self.tail.close()
+            time.sleep(LOBBY_SECONDS)
+
+
+class RaidMonitor:
+    def __init__(self, tail: LogTail, hotkey: Hotkey, status: StatusWindow):
+        self.tail = tail
+        self.hotkey = hotkey
+        self.status = status
+        self.marked = False
+
+    def start(self) -> None:
+        self.marked = False
+        self.status.show(False)
+        log.info("Raid started.")
+
+    def run(self, process: int) -> None:
+        # 只订阅文件名和目录名变动。普通日志追加不触发重新扫描。
+        changes = kernel.FindFirstChangeNotificationW(str(self.tail.logs), True, 0x1 | 0x2)
+        if changes == INVALID_HANDLE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            self.start()
+            self.listen(process, changes)
+        finally:
+            kernel.FindCloseChangeNotification(changes)
+
+    def listen(self, process: int, changes: int) -> None:
+        session = self.tail.session
+        # Python 3.12 在 Windows 上的 monotonic 可能只有 15.625ms 分辨率。
+        deadline = time.perf_counter()
+        size_check = deadline + 1.0
+        last_error = None
+        check_names = True
+        while not signaled(process):
+            try:
+                event = self.tail.next_event() if self.tail.path else None
+                if event == "end":
+                    self.finish(process)
+                    return
+                if event == "start":
+                    self.start()
+                    continue
+                if self.hotkey.toggled():
+                    self.marked = not self.marked
+                    self.status.show(self.marked)
+                    log.info("Raid marked: KEEP Tarkov." if self.marked
+                             else "Mark cancelled: FORCE CLOSE at raid end.")
+                self.status.pump()
+                if signaled(changes):
+                    if not kernel.FindNextChangeNotification(changes):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    check_names = True
+                if check_names:
+                    self.tail.refresh()
+                    if self.tail.session != session:
+                        return
+                    check_names = False
+                now = time.perf_counter()
+                if now >= size_check:
+                    size_check = now + 1.0
+                    if self.tail.stream and os.fstat(self.tail.stream.fileno()).st_size < self.tail.offset:
+                        self.tail.select(self.tail.path)
+                        return
+                last_error = None
+            except OSError as error:
+                self.tail.close()
+                if str(error) != last_error:
+                    last_error = str(error)
+                    log.error("Raid log read failed, retrying: %s", error)
+                time.sleep(0.05)
+                self.tail.refresh()
+                if self.tail.session != session:
+                    return
+            deadline += RAID_SECONDS
+            now = time.perf_counter()
+            if deadline > now:
+                time.sleep(deadline - now)
+            else:
+                deadline = now
+
+    def finish(self, process: int) -> None:
+        if self.hotkey.toggled():
+            self.marked = not self.marked
+        if self.marked:
+            log.info("Raid ended: keeping Tarkov open.")
             return
         try:
-            stamp = self.session.stat().st_mtime_ns
-        except FileNotFoundError:
-            self.raid.reset()
-            self.session = self.path = None
-            return
-        if stamp == self.session_stamp:
-            return
-        current = max(self.session.glob("* output_*.log"), default=None)
-        if current != self.path:
-            self.path = current
-            self.offset = 0
-            self.partial = b""
-        self.session_stamp = stamp
-
-    def poll(self) -> None:
-        self.refresh()
-        if not self.path:
-            return
-        with self.path.open("rb") as stream:
-            size = stream.seek(0, os.SEEK_END)
-            if size < self.offset:
-                self.raid.reset()
-                self.offset = 0
-                self.partial = b""
-            if size == self.offset:
-                return
-            stream.seek(self.offset)
-            while self.offset < size:
-                chunk = stream.read(min(65536, size - self.offset))
-                if not chunk:
-                    break
-                self.offset += len(chunk)
-                lines = (self.partial + chunk).split(b"\n")
-                self.partial = lines.pop()
-                for line in lines:
-                    if line:
-                        self.raid.handle_line(line.rstrip(b"\r"))
+            stop_tarkov(process)
+        except OSError as error:
+            log.error("Could not stop Tarkov: %s", error)
+        else:
+            log.info("Unmarked raid ended: termination requested.")
 
 
 def watch_logs(logs: Path, user32, status: StatusWindow) -> None:
-    raid = Raid(user32, status)
-    tail = LogTail(logs, raid)
-    last_error = None
-    deadline = time.monotonic()
-    while True:
-        try:
-            raid.read_hotkeys()
-            tail.poll()
-            status.pump()
-            last_error = None
-        except OSError as error:
-            if str(error) != last_error:
-                last_error = str(error)
-                log.error("Log read failed, retrying: %s", error)
-        # 用固定节拍抵消唤醒延迟，处理超时时跳过已错过的轮次。
-        deadline += POLL_SECONDS
-        now = time.monotonic()
-        if deadline > now:
-            time.sleep(deadline - now)
-        else:
-            deadline = now
+    hotkey = Hotkey(user32)
+    with closing(LogTail(logs)) as tail:
+        lobby = LobbyMonitor(tail, hotkey, status)
+        while True:
+            lobby.wait_for_raid()
+            try:
+                with game_process(logs.parent / GAME_EXE, tail.session) as process:
+                    RaidMonitor(tail, hotkey, status).run(process)
+            except (OSError, RuntimeError) as error:
+                log.error("Raid monitor unavailable: %s", error)
+            finally:
+                status.hide()
+                tail.close()
 
 
 def main() -> int:
